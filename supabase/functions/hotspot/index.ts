@@ -85,6 +85,24 @@ function generatePaymentReference(length = 10): string {
   for (let i = 0; i < length; i++) r += chars[b[i] % chars.length];
   return r;
 }
+// Squad's verify endpoint does not echo payment metadata, so we carry the
+// device MAC inside the transaction reference itself. This lets the browser
+// callback and check-status reconstruct the order if the webhook is late or missing.
+function macToHex(mac?: string): string {
+  const h = String(mac || "").replace(/[^0-9a-fA-F]/g, "");
+  return h.length >= 12 ? h.slice(0, 12).toUpperCase() : "";
+}
+function parseSquadMac(ref: string): string {
+  const body = String(ref || "");
+  if (body.startsWith("SQ") && body.length >= 14) {
+    const h = body.slice(2, 14);
+    if (/^[0-9A-Fa-f]{12}$/.test(h)) {
+      const parts = h.toUpperCase().match(/.{2}/g);
+      if (parts) return parts.join(":");
+    }
+  }
+  return "unknown";
+}
 function expiryFromPlan(code: string): Date {
   const map: Record<string, number> = { "24hr": 24, "3d": 72, "5d": 120, "7d": 168, "14d": 336, "30d": 720 };
   const hours = map[code] ?? 24;
@@ -129,12 +147,19 @@ function contactEmail(email?: string, phone?: string): string {
 }
 
 // ---------- payment providers ----------
+function squadBaseUrl(): string {
+  const secret = Deno.env.get("SQUAD_SECRET_KEY") || "";
+  return Deno.env.get("SQUAD_BASE_URL") ||
+    (secret.startsWith("sandbox_") ? "https://sandbox-api-d.squadco.com" : "https://api-d.squadco.com");
+}
+
 async function initSquad(
   { email, phone, amount, plan, mac }: { email?: string; phone?: string; amount: number; plan: string; mac?: string },
 ): Promise<{ checkoutUrl: string; paymentReference: string }> {
-  const base = Deno.env.get("SQUAD_BASE_URL") || "https://api-d.squadco.com";
+  const base = squadBaseUrl();
   const secret = Deno.env.get("SQUAD_SECRET_KEY")!;
-  const reference = "SQ" + generatePaymentReference(10);
+  const macHex = macToHex(mac);
+  const reference = "SQ" + macHex + generatePaymentReference(macHex ? 6 : 10);
   const res = await fetch(`${base}/transaction/initiate`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${secret}` },
@@ -152,7 +177,10 @@ async function initSquad(
     }),
   });
   const data = await res.json();
-  return { checkoutUrl: data?.data?.checkout_url, paymentReference: reference };
+  if (!res.ok || !data?.data?.checkout_url) {
+    throw new Error(`squad init failed: ${data?.message || JSON.stringify(data)}`);
+  }
+  return { checkoutUrl: data.data.checkout_url, paymentReference: reference };
 }
 
 async function initPaystack(
@@ -298,10 +326,31 @@ async function paystackVerify(ref: string): Promise<Record<string, any> | null> 
   return null;
 }
 
+/** Server-to-server confirmation with Squad (returns Squad's `data` when successful). */
+async function verifySquad(ref: string): Promise<Record<string, any> | null> {
+  const secret = Deno.env.get("SQUAD_SECRET_KEY") || "";
+  if (!secret || !ref) return null;
+  try {
+    const res = await fetch(`${squadBaseUrl()}/transaction/verify/${encodeURIComponent(ref)}`, {
+      headers: { Authorization: `Bearer ${secret}` },
+    });
+    if (!res.ok) {
+      console.error(`squad verify ${ref} -> HTTP ${res.status}`);
+      return null;
+    }
+    const body = await res.json();
+    const d = body?.data;
+    if (d && String(d.transaction_status || "").toLowerCase() === "success") return d;
+  } catch (e) {
+    console.error(`squad verify ${ref} failed`, e);
+  }
+  return null;
+}
+
 /**
  * Idempotent safety net: if a reference has no queue row, verify it with the
  * payment provider and create the order when the charge is successful.
- * Covers lost/failed webhooks and the historical silent-insert failures.
+ * Covers lost/failed/late webhooks for BOTH Paystack and Squad.
  */
 async function ensureQueued(ref: string, reason: string): Promise<"existing" | "created" | "missing"> {
   if (!ref) return "missing";
@@ -310,8 +359,29 @@ async function ensureQueued(ref: string, reason: string): Promise<"existing" | "
     .from("payment_queue").select("id").eq("transaction_id", ref).limit(1);
   if (existing && existing.length > 0) return "existing";
 
-  // This deployment is Paystack; Squad recovery is not implemented.
-  if ((await getActiveProvider()) !== "paystack") return "missing";
+  if (/^SQ/i.test(ref)) {
+    const sq = await verifySquad(ref);
+    if (!sq) return "missing";
+    const amountNaira = Number(sq.transaction_amount ?? sq.amount ?? 0) / 100;
+    const planCode = normalizePlan(undefined, amountNaira);
+    if (!planCode) {
+      await logActivity("reconcile", `Paid Squad ref ${ref} has unknown amount (${amountNaira})`, { ref, level: "error" });
+      return "missing";
+    }
+    const email = String(sq.email || sq.customer_email || "");
+    const m = email.match(/^(\d+)@dreamhatcher\.ink$/i);
+    const phone = m ? m[1] : "";
+    await enqueue({
+      ref,
+      email: phone ? "" : email,
+      phone,
+      planCode,
+      mac: parseSquadMac(ref),
+      provider: "Squad",
+    });
+    await logActivity("reconcile", `Recovered paid Squad transaction ${ref} via ${reason} -> ${planCode}`, { ref, level: "queue" });
+    return "created";
+  }
 
   const tx = await paystackVerify(ref);
   if (!tx) return "missing";
@@ -938,11 +1008,28 @@ serve(async (req: Request) => {
     if (path === "/squad-callback" && method === "GET") {
       const ref = queryParams(req).get("transaction_ref") || queryParams(req).get("reference") || "";
       await logActivity("callback", `🔗 Squad callback: ${ref}`, { ref, level: "callback" });
+      // Belt-and-braces: if the webhook has not landed yet, confirm the charge
+      // directly with Squad and provision the account now. Idempotent by ref,
+      // so it is safe even when the webhook also fires.
+      if (ref) {
+        try {
+          await ensureQueued(ref, "squad-callback");
+        } catch (e) {
+          console.error("squad callback verify error", e);
+        }
+      }
       return new Response(null, { status: 302, headers: { Location: `${SUCCESS_PAGE}?reference=${encodeURIComponent(ref)}` } });
     }
     if (path === "/paystack-callback" && method === "GET") {
       const ref = queryParams(req).get("reference") || queryParams(req).get("trxref") || "";
       await logActivity("callback", `🔗 Paystack callback: ${ref}`, { ref, level: "callback" });
+      if (ref) {
+        try {
+          await ensureQueued(ref, "paystack-callback");
+        } catch (e) {
+          console.error("paystack callback verify error", e);
+        }
+      }
       return new Response(null, { status: 302, headers: { Location: `${SUCCESS_PAGE}?reference=${encodeURIComponent(ref)}` } });
     }
 
