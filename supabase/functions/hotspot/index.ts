@@ -506,11 +506,11 @@ async function mikhmonSync(req: Request): Promise<Response> {
       firstLoginOnly: true,
       active,
     });
-    const changed = result.created + result.updated + result.failed;
+    const changed = result.created + result.updated + result.deleted + result.failed;
     if (!dryRun && changed > 0) {
       await logActivity(
         "mikhmon",
-        `Mikhmon sync: ${result.created} new, ${result.updated} updated, ${result.skipped} not yet logged in, ${result.failed} failed, ${result.unchanged} unchanged`,
+        `Mikhmon sync: ${result.created} new, ${result.updated} updated, ${result.deleted} free removed, ${result.skipped} skipped, ${result.failed} failed, ${result.unchanged} unchanged`,
         { level: "mikhmon" },
       );
     }

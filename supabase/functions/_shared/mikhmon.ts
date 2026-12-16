@@ -40,10 +40,23 @@ export interface MikhmonSyncResult {
   skipped: number;
   created: number;
   updated: number;
+  deleted: number;
   unchanged: number;
   failed: number;
   names: string[];
   preview: Array<{ name: string; expires_at: string | null }>;
+}
+
+// Router-side free users: they stay on the router/Mikhmon but must never appear
+// on the dashboard or count toward revenue. Add a router comment containing
+// FREE (e.g. "2027-01-15 13:00:00 FREE") to exclude others without a deploy.
+const FREE_MIKHMON_USERS = new Set(["ib"]);
+
+function isFreeMikhmonUser(input: MikhmonUserInput): boolean {
+  const name = String(input?.name ?? "").trim().toLowerCase();
+  if (!name) return false;
+  if (FREE_MIKHMON_USERS.has(name)) return true;
+  return /(^|\s)FREE(\s|$)/i.test(String(input?.comment ?? ""));
 }
 
 /** Maps Mikhmon voucher profile names to the plan codes used by the dashboards. */
@@ -140,13 +153,18 @@ export async function syncMikhmonUsers(
   opts: { dryRun?: boolean; firstLoginOnly?: boolean; active?: string[] } = {},
 ): Promise<MikhmonSyncResult> {
   const activeSet = new Set((opts.active ?? []).map((x) => String(x)));
+  const freeNames = new Set<string>(FREE_MIKHMON_USERS);
+  for (const user of users) {
+    if (isFreeMikhmonUser(user)) freeNames.add(String(user?.name ?? "").trim().toLowerCase());
+  }
+  const isFreeRow = (r: MikhmonRow) => freeNames.has(r.mikrotik_username.trim().toLowerCase());
   const candidates = users.map(toMikhmonRow).filter((r): r is MikhmonRow => r !== null);
-  // Only paid plans are allowed on the dashboard. 6-Hours, default and any
-  // unrecognised profile are always excluded, even if the user logged in.
+  // Only paid plans are allowed on the dashboard. 6-Hours, default, free users
+  // and any unrecognised profile are always excluded, even if they logged in.
   const paid = candidates.filter((r) => PAID_PLANS.has(r.plan));
-  const rows = opts.firstLoginOnly
+  const rows = (opts.firstLoginOnly
     ? paid.filter((r) => activeSet.has(r.mikrotik_username) || r.expires_at !== null)
-    : paid;
+    : paid).filter((r) => !isFreeRow(r));
   const names = rows.map((r) => r.mikrotik_username);
   const result: MikhmonSyncResult = {
     received: users.length,
@@ -154,6 +172,7 @@ export async function syncMikhmonUsers(
     skipped: candidates.length - rows.length,
     created: 0,
     updated: 0,
+    deleted: 0,
     unchanged: 0,
     failed: 0,
     names,
@@ -168,8 +187,21 @@ export async function syncMikhmonUsers(
     .like("transaction_id", "mikhmon-%");
   if (readError) throw new Error(readError.message || "Failed to read existing Mikhmon users");
 
+  // Free/router-only users must not remain on the dashboard or in revenue.
+  const keptExisting: any[] = [];
+  for (const old of existing ?? []) {
+    const uname = String(old.mikrotik_username ?? "").trim().toLowerCase();
+    if (freeNames.has(uname)) {
+      const { error } = await sb.from("payment_queue").delete().eq("id", old.id);
+      if (error) result.failed++;
+      else result.deleted++;
+    } else {
+      keptExisting.push(old);
+    }
+  }
+
   const byTx = new Map<string, any>();
-  for (const row of existing ?? []) byTx.set(String(row.transaction_id), row);
+  for (const row of keptExisting) byTx.set(String(row.transaction_id), row);
 
   const sameDate = (a: unknown, b: string | null): boolean => {
     if (!a && !b) return true;
@@ -230,7 +262,7 @@ export async function syncMikhmonUsers(
 
   // Backfill rows whose first sync happened before the expiry was known (the
   // router on-login comment was not written). First seen + plan duration.
-  for (const old of existing ?? []) {
+  for (const old of keptExisting) {
     if (old.expires_at || applied.has(String(old.transaction_id))) continue;
     if (!old.created_at) continue;
     const input = inputs.get(String(old.mikrotik_username ?? ""));

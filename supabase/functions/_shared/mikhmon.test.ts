@@ -75,12 +75,16 @@ class Query {
   eq(col: string, val: unknown) { this.eqs.push([col, val]); return this; }
   update(row: any) { this.mode = "update"; this.payload = row; return this; }
   insert(row: any) { this.mode = "insert"; this.payload = row; return this; }
+  delete() { this.mode = "delete"; return this; }
 
   then(resolve: (value: any) => void) {
     if (this.mode === "select") {
       resolve({ data: this.db.select(this.table, this.eqs, this.likes), error: null });
     } else if (this.mode === "insert") {
       this.db.insert(this.table, this.payload);
+      resolve({ error: null });
+    } else if (this.mode === "delete") {
+      this.db.delete(this.table, this.eqs);
       resolve({ error: null });
     } else {
       this.db.update(this.table, this.payload, this.eqs);
@@ -126,6 +130,10 @@ class FakeDb {
     for (const existing of this.tables[table]) {
       if (idFilter === undefined || existing.id === idFilter) Object.assign(existing, row);
     }
+  }
+  delete(table: string, eqs: Array<[string, unknown]>) {
+    const idFilter = eqs.find(([col]) => col === "id")?.[1];
+    this.tables[table] = this.tables[table].filter((row) => idFilter !== undefined && row.id !== idFilter);
   }
 }
 
@@ -277,5 +285,31 @@ Deno.test("backfills expiry for an existing row from first-seen plus plan durati
   assertEquals(res.updated, 1);
   assertEquals(db.tables.payment_queue[0].expires_at, "2026-10-23T10:00:00.000Z");
   assertEquals(res.preview[0].expires_at, "2026-10-23T10:00:00.000Z");
+});
+
+Deno.test("free/router-only users are excluded and removed from the dashboard/revenue", async () => {
+  const db = new FakeDb();
+  db.tables.payment_queue.push({
+    id: 1,
+    transaction_id: "mikhmon-ib",
+    mikrotik_username: "ib",
+    mikrotik_password: "*****",
+    plan: "30d",
+    mac_address: "",
+    status: "processed",
+    expires_at: "2027-01-15T12:08:57.000Z",
+    created_at: "2026-12-16T12:13:16.000Z",
+    customer_email: "Mikhmon (30d)",
+    customer_phone: "Mikhmon",
+  });
+  const res = await syncMikhmonUsers(db, [
+    { name: "ib", password: "*****", profile: "30-Days", comment: "2027-01-15 13:08:57" },
+    { name: "paid", password: "paid", profile: "24hr", comment: "2026-12-17 10:00:00" },
+  ], { firstLoginOnly: true, active: ["ib", "paid"] });
+
+  assertEquals(res.created, 1);
+  assertEquals(res.deleted, 1);
+  assertEquals(res.names, ["paid"]);
+  assertEquals(db.tables.payment_queue.map((r) => r.mikrotik_username), ["paid"]);
 });
 
