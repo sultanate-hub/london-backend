@@ -172,7 +172,7 @@ async function initSquad(
       customer_name: "WiFi Customer",
       callback_url: `${PUBLIC_BASE}/squad-callback`,
       payment_channels: ["card", "bank", "ussd", "transfer"],
-      metadata: { mac_address: mac || "unknown", plan, phone: phone || "" },
+      metadata: { site: "london", mac_address: mac || "unknown", plan, phone: phone || "" },
       pass_charge: false,
     }),
   });
