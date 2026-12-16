@@ -183,7 +183,7 @@ export async function syncMikhmonUsers(
 
   const { data: existing, error: readError } = await sb
     .from("payment_queue")
-    .select("id, transaction_id, mikrotik_password, plan, mac_address, status, expires_at, created_at, customer_email, customer_phone")
+    .select("id, transaction_id, mikrotik_username, mikrotik_password, plan, mac_address, status, expires_at, created_at, customer_email, customer_phone")
     .like("transaction_id", "mikhmon-%");
   if (readError) throw new Error(readError.message || "Failed to read existing Mikhmon users");
 
